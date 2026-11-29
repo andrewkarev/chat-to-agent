@@ -37,7 +37,8 @@ export function buildSystemPrompt(ctx: PromptContext): string {
     sections.push(
       withLineBreaks([
         '# Delegation',
-        '- For broad questions that span several parts of the codebase, use `task` and investigate the parts in parallel in one call.',
+        '- Use `task` with `role: "explorer"` for broad read-only codebase research; you can issue multiple `explorer` calls in parallel for non-overlapping questions.',
+        '- Use `task` with `role: "executor"` for scoped implementation or verification work (keep `executor` calls sequential).',
         '- For a narrow lookup (one file, one symbol), use `read` or `grep` directly.',
         '- Treat subagent reports as leads: verify key claims with `read` before relying on them.',
         '- Synthesize the reports into one answer and resolve conflicts between them.',

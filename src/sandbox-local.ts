@@ -10,6 +10,9 @@ export function createLocalSandbox(dir: string): Sandbox {
       const file = Bun.file(new URL(filePath, Bun.pathToFileURL(`${dir}/`)));
       return await file.text();
     },
+    writeFile: async (filePath, content) => {
+      await Bun.write(new URL(filePath, Bun.pathToFileURL(`${dir}/`)), content);
+    },
     exec: async (command) => {
       try {
         const proc = Bun.spawn({

@@ -14,8 +14,12 @@ export async function createJustBashSandbox(dir: string): Promise<Sandbox> {
     workingDirectory: MOUNT,
     bin: { rg: 'rg' },
     readFile: async (filePath) => {
-      const virtualPath = `${MOUNT}/${filePath}`;
+      const virtualPath = getPath(filePath);
       return jb.readFile(virtualPath);
+    },
+    writeFile: async (filePath, content) => {
+      const virtualPath = getPath(filePath);
+      await jb.writeFiles({ [virtualPath]: content });
     },
     exec: async (command) => {
       const isCommandsList = Array.isArray(command);
@@ -33,4 +37,8 @@ export async function createJustBashSandbox(dir: string): Promise<Sandbox> {
       await jb.stop();
     },
   };
+}
+
+function getPath(filePath: string) {
+  return `${MOUNT}/${filePath}`;
 }
