@@ -6,91 +6,168 @@ import {
   type ModelMessage,
   type PrepareStepResult,
   type StepResult,
+  type ToolSet,
 } from 'ai';
 import { z } from 'zod';
 import type { Sandbox } from '../sandbox';
-import type { createReadTool } from './read';
+import { createApproval, createBashTool } from './bash';
+import type { createEditTool } from './edit';
 import type { createGrepTool } from './grep';
+import type { createReadTool } from './read';
 
-type ParentTools = {
+export type SubagentRole = 'explorer' | 'executor';
+
+export interface TaskToolOptions {
+  sandbox: Sandbox;
+  tools: SubagentTools;
+  models: Record<SubagentRole, LanguageModel>;
+  delegatedTrust?: string[];
+}
+
+type SubagentTools = {
   read: ReturnType<typeof createReadTool>;
   grep: ReturnType<typeof createGrepTool>;
+  edit: ReturnType<typeof createEditTool>;
 };
 
-const MAX_EXPLORERS = 3;
-const MAX_EXPLORER_STEPS = 8;
+interface RoleConfig {
+  label: string;
+  maxSteps: number;
+  tools: ToolSet;
+  instructions: (workingDirectory: string) => string;
+}
+
+const DEFAULT_DELEGATED_TRUST = [
+  'bun test',
+  'bun run typecheck',
+  'bunx tsc',
+  'git status',
+  'git diff',
+  'git log',
+  'ls',
+  'cat',
+  'head',
+  'tail',
+  'wc',
+  'pwd',
+  'which',
+  'find',
+];
+
 const FINAL_STEP_PROMPT =
   'Step limit reached. Do not call tools. Write your final report now from what you have gathered.';
 
 const DESCRIPTION = `
-  Delegate research to up to ${MAX_EXPLORERS} read-only subagents that run in parallel.
-  WHEN TO USE: investigating a codebase, finding patterns, gathering context
-    across many files.
-  WHEN NOT TO USE: making changes (the subagents cannot write or run commands).
-  DO NOT USE FOR: tasks that need decisions or askUser interactions.
+  Delegate a self-contained subtask to an isolated subagent.
+  ROLES:
+    - explorer: Read-only research agent (read, grep). Fast and cheap.
+      Use for investigating the codebase, finding patterns, and gathering context.
+    - executor: Implementation agent (read, grep, edit, delegated bash).
+      Use for scoped changes or running permitted build, test, and typecheck commands.
+  WHEN TO USE:
+    - Broad codebase exploration that would clutter this conversation (explorer).
+    - Scoped implementation or verification tasks (executor).
+  WHEN NOT TO USE:
+    - Narrow single-file or single-symbol lookups (use read or grep directly).
+    - Tasks requiring interactive user decisions.
   HOW TO USE:
-    - Split the question into independent tasks with non-overlapping scope
-      (different directories, modules, or questions).
     - Make each task self-contained: subagents do not see this conversation.
-      Include paths, names, what to look for, and what to report.
-    - Do not split dependent steps, where one task needs another's answer.
+      Include paths, symbol names, what to do, and what to report.
+    - For parallel research, emit multiple explorer calls in one step with
+      non-overlapping scope. Keep executor calls sequential to avoid conflicts.
 `;
 
-const instructions = (workingDirectory: string) => `
-  You are an explorer agent. Investigate and report back concisely. Working directory: ${workingDirectory}
-`;
-
-export function createTaskTool(
-  sandbox: Sandbox,
-  parentTools: ParentTools,
-  model: LanguageModel,
-) {
-  const runExplorer = async (task: string, index: number) => {
-    const explorer = new ToolLoopAgent({
-      model,
-      instructions: instructions(sandbox.workingDirectory),
-      tools: { read: parentTools.read, grep: parentTools.grep },
-      onStepEnd: (step) => logStep(index, step),
-      prepareStep: ({ stepNumber, messages }) =>
-        prepareFinalStep(stepNumber, messages),
-      stopWhen: stepCountIs(MAX_EXPLORER_STEPS),
-    });
-
-    try {
-      const { text, steps } = await explorer.generate({ prompt: task });
-
-      return formatResponse(text, steps);
-    } catch (e: unknown) {
-      return handleError(e);
-    }
-  };
+export function createTaskTool({
+  sandbox,
+  tools,
+  models,
+  delegatedTrust = DEFAULT_DELEGATED_TRUST,
+}: TaskToolOptions) {
+  const roles = createRoles(sandbox, tools, delegatedTrust);
 
   return tool({
     description: DESCRIPTION,
     inputSchema: z.object({
-      tasks: z
-        .array(z.string().describe('Self-contained question for one subagent'))
-        .min(1)
-        .max(MAX_EXPLORERS)
-        .describe('Independent tasks to investigate in parallel'),
+      role: z
+        .enum(['explorer', 'executor'])
+        .default('explorer')
+        .describe('Subagent role to handle this task'),
+      task: z.string().describe('Self-contained instructions for the subagent'),
     }),
-    execute: async ({ tasks }) => {
-      const results = await Promise.all(tasks.map(runExplorer));
-
-      return results
-        .map((result, i) => `## Explorer ${i + 1}: ${tasks[i]}\n${result}`)
-        .join('\n\n');
-    },
+    execute: async ({ role, task }) =>
+      runSubagent(roles[role], models[role], sandbox.workingDirectory, task),
   });
 }
 
-function formatResponse(text: string, steps: StepResult<any>[]) {
-  const limitNote =
-    steps.length >= MAX_EXPLORER_STEPS ? ', step limit reached' : '';
+function createRoles(
+  sandbox: Sandbox,
+  tools: SubagentTools,
+  delegatedTrust: string[],
+): Record<SubagentRole, RoleConfig> {
+  const delegatedBash = createBashTool(
+    sandbox,
+    createApproval({ mode: 'delegated', trust: delegatedTrust }),
+  );
+
+  return {
+    explorer: {
+      label: 'Explorer',
+      maxSteps: 10,
+      tools: { read: tools.read, grep: tools.grep },
+      instructions: (wd) =>
+        `You are an explorer agent. Investigate the codebase and report back concisely with exact file paths and findings. Working directory: ${wd}`,
+    },
+    executor: {
+      label: 'Executor',
+      maxSteps: 15,
+      tools: {
+        read: tools.read,
+        grep: tools.grep,
+        edit: tools.edit,
+        bash: delegatedBash,
+      },
+      instructions: (wd) =>
+        `You are an executor agent. Complete the assigned task using your tools, verify your work, and report back concisely. Working directory: ${wd}`,
+    },
+  };
+}
+
+async function runSubagent(
+  config: RoleConfig,
+  model: LanguageModel,
+  workingDirectory: string,
+  task: string,
+): Promise<string> {
+  const subagent = new ToolLoopAgent({
+    model,
+    instructions: config.instructions(workingDirectory),
+    tools: config.tools,
+    onStepEnd: (step) => logStep(config.label, step),
+    stopWhen: stepCountIs(config.maxSteps),
+    prepareStep: ({ stepNumber, messages }) =>
+      prepareFinalStep(stepNumber, messages, config.maxSteps),
+  });
+
+  try {
+    const { text, steps } = await subagent.generate({ prompt: task });
+
+    return formatResponse(config.label, text, steps, config.maxSteps);
+  } catch (e: unknown) {
+    return handleError(e);
+  }
+}
+
+function formatResponse(
+  label: string,
+  text: string,
+  steps: StepResult<ToolSet>[],
+  maxSteps: number,
+) {
+  const limitNote = steps.length >= maxSteps ? ', step limit reached' : '';
 
   return text
-    ? `[Explorer: ${steps.length} steps${limitNote}]\n${text}`
-    : '(no response from subagent)';
+    ? `[${label}: ${steps.length} steps${limitNote}]\n${text}`
+    : `(no response from ${label.toLowerCase()} subagent)`;
 }
 
 function handleError(e: unknown): string {
@@ -99,17 +176,18 @@ function handleError(e: unknown): string {
     : `Subagent error: ${e}`;
 }
 
-function logStep(index: number, step: StepResult<any>) {
+function logStep(label: string, step: StepResult<ToolSet>) {
   console.log(
-    `\n[Subagent ${index + 1}] Model: ${step.model.modelId} | step: ${step.stepNumber} | input tokens: ${step.usage.inputTokens} | output tokens: ${step.usage.outputTokens}\n`,
+    `\n[${label}] Model: ${step.model.modelId} | step: ${step.stepNumber} | input tokens: ${step.usage.inputTokens} | output tokens: ${step.usage.outputTokens}\n`,
   );
 }
 
 function prepareFinalStep(
   stepNumber: number,
   messages: ModelMessage[],
-): PrepareStepResult<ParentTools> {
-  return stepNumber === MAX_EXPLORER_STEPS - 1
+  maxSteps: number,
+): PrepareStepResult<ToolSet> {
+  return stepNumber === maxSteps - 1
     ? {
         toolChoice: 'none',
         activeTools: [],

@@ -5,6 +5,7 @@ import { writeTrace } from './src/trace';
 import {
   createBashTool,
   createApproval,
+  createEditTool,
   createReadTool,
   createGrepTool,
   createTaskTool,
@@ -59,16 +60,20 @@ const projectContext = await sandbox
 const tools = {
   read: createReadTool(sandbox),
   grep: createGrepTool(sandbox),
+  edit: createEditTool(sandbox),
   bash: createBashTool(sandbox, createApproval({ mode: 'interactive' })),
 };
 
 const toolsWithTask = {
   ...tools,
-  task: createTaskTool(
+  task: createTaskTool({
     sandbox,
-    { read: tools.read, grep: tools.grep },
-    subagentModel,
-  ),
+    tools: { read: tools.read, grep: tools.grep, edit: tools.edit },
+    models: {
+      explorer: subagentModel,
+      executor: subagentModel,
+    },
+  }),
 };
 
 const instructions = buildSystemPrompt({

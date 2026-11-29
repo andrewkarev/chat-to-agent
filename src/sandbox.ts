@@ -3,6 +3,7 @@ export interface Sandbox {
   workingDirectory: string;
   bin: { rg: string };
   readFile(path: string): Promise<string>;
+  writeFile(path: string, content: string): Promise<void>;
   exec(
     command: string | string[],
   ): Promise<{ stdout: string; exitCode: number }>;
